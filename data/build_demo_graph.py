@@ -4,11 +4,16 @@ Nodes: ingredient, flavour, nutrient, process, cuisine.
 Edges from ingredient: has_flavour, contains, prepared_by, belongs_to.
 
 A handful of novel proteins (mycoprotein-X, precision-casein, microalgae-Y)
-get the feature-modality edges but no cuisine edge, so they can be evaluated
-cold-start later on.
-"""
+get the feature-modality edges but no cuisine edge, so they can be
+evaluated cold-start later on.
 
-from __future__ import annotations
+The cuisine assignments below are my own judgement calls. There is no
+canonical "halloumi belongs to middle_eastern, not greek/cypriot" — the
+point of the labels is just to give the supervised head something to learn
+against. The cold-start evaluation doesn't depend on them being
+objectively correct, only on them being consistent with the flavour /
+nutrient / process profiles each ingredient also carries.
+"""
 
 from dataclasses import dataclass, field
 
@@ -225,7 +230,7 @@ def summarise(g):
 
 if __name__ == "__main__":
     g = build_graph()
-    print("[data] built heterogeneous graph:", summarise(g))
+    print("heterogeneous graph:", summarise(g))
     for t in NODE_TYPES:
         print(f"  {t:12s}  n={g.n(t):3d}")
     for et, edges in g.edges.items():

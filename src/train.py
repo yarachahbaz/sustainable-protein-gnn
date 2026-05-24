@@ -1,10 +1,15 @@
-"""Training: supervised cuisine CE + InfoNCE over same-cuisine pairs.
+"""Train the heterogeneous GNN.
 
-Novel proteins are excluded from both losses so we can use them for
-cold-start retrieval at evaluation time.
+Two losses are summed each step:
+  - cross-entropy from ingredient embedding to cuisine label, through a
+    single linear head;
+  - InfoNCE over (ingredient, random same-cuisine sibling) pairs.
+
+Novel proteins (mycoprotein-X, precision-casein, microalgae-Y) still take
+part in the message-passing forward pass through their feature edges, but
+they are skipped for both losses so we can use them for cold-start
+retrieval at evaluation time.
 """
-
-from __future__ import annotations
 
 import random
 from collections import defaultdict
@@ -16,6 +21,7 @@ from src.model import CuisineHead, HeteroAttentionNet, info_nce_loss
 
 
 def _build_edge_index_dict(g, device):
+    """Pack the dict-of-edge-lists graph into PyTorch edge_index tensors."""
     out = {}
     for et, edges in g.edges.items():
         if not edges:
@@ -26,20 +32,19 @@ def _build_edge_index_dict(g, device):
     return out
 
 
-def _ingredient_cuisine_pairs(g):
-    return list(g.edges.get(("ingredient", "belongs_to", "cuisine"), []))
-
-
-def _cuisine_groups(g):
-    pairs = _ingredient_cuisine_pairs(g)
-    ing2cui = {i: c for i, c in pairs}
-    cui2ing = defaultdict(list)
-    for i, c in pairs:
-        cui2ing[c].append(i)
-    return ing2cui, dict(cui2ing)
+def _cuisine_lookups(g):
+    """Forward map ingredient -> cuisine, plus the inverse buckets."""
+    pairs = list(g.edges.get(("ingredient", "belongs_to", "cuisine"), []))
+    ing_to_cui = dict(pairs)
+    cui_to_ings = defaultdict(list)
+    for ing, cui in pairs:
+        cui_to_ings[cui].append(ing)
+    return ing_to_cui, dict(cui_to_ings)
 
 
 def train(g, embed_dim=64, epochs=200, lr=5e-3, seed=42, verbose=True):
+    # Seed torch and python RNG together. The contrastive positive sampling
+    # uses random.choice, so both matter for reproducibility.
     torch.manual_seed(seed)
     random.seed(seed)
     device = torch.device("cpu")
@@ -51,43 +56,57 @@ def train(g, embed_dim=64, epochs=200, lr=5e-3, seed=42, verbose=True):
     head = CuisineHead(embed_dim, n_cuisines=g.n("cuisine")).to(device)
     opt = torch.optim.Adam(list(model.parameters()) + list(head.parameters()), lr=lr)
 
-    ei = _build_edge_index_dict(g, device)
-    ing2cui, cui2ing = _cuisine_groups(g)
+    edge_index_dict = _build_edge_index_dict(g, device)
+    ing_to_cui, cui_to_ings = _cuisine_lookups(g)
 
-    labelled_ings = list(ing2cui.keys())
-    if len(labelled_ings) < 2:
-        raise RuntimeError("need at least two labelled ingredients to train")
+    labelled = list(ing_to_cui.keys())
+    if len(labelled) < 2:
+        raise RuntimeError("Need at least two labelled ingredients to train.")
+
+    # Note: the novel proteins still appear in the forward pass — their
+    # has_flavour / contains / prepared_by edges still send messages to the
+    # flavour, nutrient and process nodes. They are held out at the *loss*
+    # level only. That is the whole point: their representation has to be
+    # built from feature edges alone, with no supervision on the cuisine
+    # head, otherwise the cold-start evaluation is not really cold.
 
     history = []
     for epoch in range(1, epochs + 1):
         model.train()
         head.train()
 
-        h = model(ei)
-        h_ing = h["ingredient"]
+        node_embeds = model(edge_index_dict)
+        ing_embed = node_embeds["ingredient"]
 
-        ing_idx = torch.tensor(labelled_ings, dtype=torch.long, device=device)
-        cui_idx = torch.tensor([ing2cui[i] for i in labelled_ings], dtype=torch.long, device=device)
-        logits = head(h_ing[ing_idx])
-        sup_loss = F.cross_entropy(logits, cui_idx)
+        # Supervised CE.
+        ing_idx = torch.tensor(labelled, dtype=torch.long, device=device)
+        cui_idx = torch.tensor([ing_to_cui[i] for i in labelled], dtype=torch.long, device=device)
+        sup_loss = F.cross_entropy(head(ing_embed[ing_idx]), cui_idx)
 
+        # Contrastive: each labelled ingredient is paired with one random
+        # sibling from the same cuisine. If a cuisine has only one
+        # ingredient in the graph the ingredient is paired with itself;
+        # the InfoNCE diagonal then just pushes the other rows apart, which
+        # is harmless and rare on this graph.
         positives = []
-        for i in labelled_ings:
-            siblings = [s for s in cui2ing[ing2cui[i]] if s != i]
+        for i in labelled:
+            siblings = [s for s in cui_to_ings[ing_to_cui[i]] if s != i]
             positives.append(random.choice(siblings) if siblings else i)
         pos_idx = torch.tensor(positives, dtype=torch.long, device=device)
-        contrast_loss = info_nce_loss(h_ing[ing_idx], h_ing[pos_idx])
+        con_loss = info_nce_loss(ing_embed[ing_idx], ing_embed[pos_idx])
 
-        loss = sup_loss + contrast_loss
+        # TODO: the two losses are unweighted. On this graph sup_loss falls
+        # to ~0.05 while con_loss plateaus around 1.15 (close to log(B) for
+        # this batch size, i.e. the InfoNCE noise floor), so the supervised
+        # term dominates the gradient by epoch 50 anyway. On a real-scale
+        # graph this should probably become a tunable hyperparameter.
+        loss = sup_loss + con_loss
         opt.zero_grad()
         loss.backward()
         opt.step()
 
-        history.append((epoch, sup_loss.item(), contrast_loss.item()))
-        if verbose and (epoch % 25 == 0 or epoch == 1):
-            print(
-                f"[train] epoch {epoch:03d} | sup_loss={sup_loss.item():.3f} | "
-                f"contrastive_loss={contrast_loss.item():.3f}"
-            )
+        history.append((epoch, sup_loss.item(), con_loss.item()))
+        if verbose and (epoch == 1 or epoch % 25 == 0):
+            print(f"epoch {epoch}: sup={sup_loss.item():.3f}, contrastive={con_loss.item():.3f}")
 
     return model, head, history

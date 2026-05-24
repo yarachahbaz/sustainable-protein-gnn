@@ -1,11 +1,10 @@
 """HAN-style heterogeneous attention network plus an InfoNCE head.
 
 Per-relation linear message passing with mean aggregation at the
-destination, then attention pooling across the per-relation aggregates
-for each node. Single-hop simplification of HAN. Pure PyTorch.
+destination, then attention pooling across the per-relation aggregates for
+each node. A single-hop simplification of HAN — no metapaths, just the
+one-step neighbourhood. Plain PyTorch, no PyG or DGL.
 """
-
-from __future__ import annotations
 
 import torch
 import torch.nn as nn
@@ -13,7 +12,7 @@ import torch.nn.functional as F
 
 
 class RelationConv(nn.Module):
-    """Linear projection of source features + mean aggregation at destination."""
+    """Linear projection of source features, mean-aggregated at destinations."""
 
     def __init__(self, in_dim, out_dim):
         super().__init__()
@@ -32,9 +31,9 @@ class RelationConv(nn.Module):
 
 
 class SemanticAttention(nn.Module):
-    """Attention over a stack of per-relation embeddings.
+    """Attention pooling over a stack of per-relation embeddings.
 
-    Input: (N, R, D). Output: (N, D).
+    Input shape: (N, R, D). Output shape: (N, D).
     """
 
     def __init__(self, dim, hidden=64):
@@ -51,8 +50,9 @@ class SemanticAttention(nn.Module):
 class HeteroAttentionNet(nn.Module):
     """One layer of heterogeneous attention message passing.
 
-    For every forward relation we also add a reverse so destination
-    types receive messages too.
+    For every forward relation in the graph we also add a reverse so that
+    non-ingredient nodes (flavour, nutrient, process, cuisine) actually
+    receive messages too. Without the reverses they would never update.
     """
 
     def __init__(self, node_counts, edge_types, embed_dim=64):
@@ -101,6 +101,8 @@ class HeteroAttentionNet(nn.Module):
             if per_type_msgs[t]:
                 stacked = torch.stack(per_type_msgs[t], dim=1)
                 agg = self.sem_attn[t](stacked)
+                # Residual + L2-normalise so cosine similarity is well
+                # behaved at retrieval time.
                 new_x[t] = F.normalize(x[t] + agg, dim=-1)
             else:
                 new_x[t] = F.normalize(x[t], dim=-1)
@@ -119,7 +121,13 @@ class CuisineHead(nn.Module):
 
 
 def info_nce_loss(anchor, positive, temperature=0.1):
-    # anchor, positive: (B, D), already L2-normalised
+    """InfoNCE-style loss on L2-normalised embeddings.
+
+    The diagonal of (anchor @ positive.t()) is the positive pair score for
+    each row; cross-entropy with labels = arange treats the other entries
+    as in-batch negatives. Temperature 0.1 is a common starting point —
+    not tuned.
+    """
     logits = anchor @ positive.t() / temperature
     labels = torch.arange(anchor.size(0), device=anchor.device)
     return F.cross_entropy(logits, labels)

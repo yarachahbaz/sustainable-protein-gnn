@@ -1,32 +1,43 @@
 # sustainable-protein-gnn
 
-Small heterogeneous graph neural network for embedding food ingredients across flavour, nutrient, process and cuisine modalities. Includes a contrastive head for placing novel proteins (mycoprotein, precision-fermented casein, microalgae) into cuisine space when they have no recipe co-occurrence history to learn from.
+A small heterogeneous graph neural network that embeds food ingredients
+across flavour, nutrient, process and cuisine modalities. The contrastive
+head is there for the case I actually care about: placing novel proteins
+(mycoprotein, precision-fermented casein, microalgae) into cuisine space
+when they have no recipe history to learn from.
 
-Pure PyTorch. Runs on a CPU.
+Plain PyTorch, CPU only. The point of the repo is the architecture and the
+cold-start evaluation, not the dataset — the demo graph is synthetic.
 
-## Run it
+## Running it
 
 ```bash
-git clone https://github.com/<your-username>/sustainable-protein-gnn.git
+git clone https://github.com/yarachahbaz/sustainable-protein-gnn.git
 cd sustainable-protein-gnn
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 python run_demo.py
 ```
 
-Demo finishes in under 2 minutes on a laptop. Reproducible with `seed=42`.
+About two minutes on a laptop. Reproducible with `seed=42`.
 
-Sample output:
+Expected output:
 
 ```
-[data] built heterogeneous graph: 5 node types, 4 edge types, 77 nodes, 227 edges
-[train] epoch 001 | sup_loss=2.219 | contrastive_loss=7.918
-[train] epoch 100 | sup_loss=0.171 | contrastive_loss=1.152
-[train] epoch 200 | sup_loss=0.045 | contrastive_loss=1.147
+heterogeneous graph: 5 node types, 4 edge types, 77 nodes, 227 edges
+epoch 1: sup=2.219, contrastive=7.918
+epoch 25: sup=1.447, contrastive=1.220
+epoch 50: sup=0.676, contrastive=1.173
+epoch 75: sup=0.312, contrastive=1.159
+epoch 100: sup=0.171, contrastive=1.152
+epoch 125: sup=0.109, contrastive=1.150
+epoch 150: sup=0.077, contrastive=1.149
+epoch 175: sup=0.057, contrastive=1.148
+epoch 200: sup=0.045, contrastive=1.147
 
-[eval] leave-one-out top-3 cuisine recall: 0.920  (95% CI 0.800-1.000, n=25)
+leave-one-out top-3 cuisine recall: 0.920 (95% CI 0.800-1.000, n=25)
 
-[eval] cold-start novel protein nearest neighbours:
+cold-start nearest neighbours for novel proteins:
   mycoprotein-X
     1. tofu               cuisine=japanese        sim=0.210
     2. miso               cuisine=japanese        sim=0.205
@@ -41,20 +52,53 @@ Sample output:
     3. yogurt             cuisine=indian          sim=0.228
 ```
 
-## What it does
+## What's in it
 
 Five node types: `ingredient`, `flavour`, `nutrient`, `process`, `cuisine`.
-Four edge types from ingredients out: `has_flavour`, `contains`, `prepared_by`, `belongs_to`.
+Four forward edge types from ingredients: `has_flavour`, `contains`,
+`prepared_by`, `belongs_to`. Reverse edges are added inside the model so
+that flavour / nutrient / process / cuisine nodes also receive messages.
 
-The model is a one-layer heterogeneous attention network. Each edge type gets its own linear message function. For each destination node, messages from the same edge type are mean-aggregated. The per-edge-type aggregates are then pooled with a small attention vector. This is HAN with single-hop relations rather than full metapaths.
+The model is a single layer of HAN-style message passing. Each edge type
+has its own linear message function. For every destination node, messages
+from the same edge type are mean-aggregated; the per-edge-type aggregates
+are then pooled with a small attention vector. Single-hop rather than
+metapaths, mostly because the demo graph is too small for metapaths to add
+anything.
 
-Training has two losses:
-- supervised cuisine classification through a linear head (cross-entropy),
-- InfoNCE contrastive loss over same-cuisine ingredient pairs.
+Training has two losses, summed without weighting:
+- cross-entropy from ingredient embedding to cuisine label, via a single
+  linear head;
+- InfoNCE over (ingredient, random same-cuisine sibling) pairs.
 
-Novel proteins (`mycoprotein-X`, `precision-casein`, `microalgae-Y`) are held out from both losses and only evaluated at retrieval time.
+The novel proteins (`mycoprotein-X`, `precision-casein`, `microalgae-Y`)
+carry only their feature-modality edges. They participate in the forward
+pass because their `has_flavour` / `contains` / `prepared_by` edges still
+send messages to the flavour, nutrient and process nodes, but they are
+held out from both losses. They get evaluated at retrieval time only.
 
-The demo graph is synthetic but plausible: 28 ingredients (3 held out), 20 flavour molecules, 10 nutrients, 10 processes, 9 cuisines. A real-world version would ingest FlavorDB / FooDB / USDA.
+## Caveats
+
+This is a synthetic demo, not a benchmark.
+
+- The graph has 25 labelled ingredients across 9 cuisines. Top-3 recall of
+  0.92 should not be over-interpreted — the bootstrap CI (0.80-1.00)
+  reflects how few held-out points there are.
+- The InfoNCE loss plateaus near the noise floor of the batch and stops
+  contributing once the supervised head has converged. The two losses are
+  unweighted, which is fine here but probably wrong at scale.
+- The cold-start retrievals for the three novel proteins look reasonable
+  given the flavour / nutrient / process profiles I gave them, but those
+  profiles are themselves invented. Nothing here is validated against a
+  real food-science source.
+- Cuisine labels are my own judgement calls (see the note at the top of
+  `data/build_demo_graph.py`).
+
+A realistic version would replace `data/build_demo_graph.py` with an
+ingestion of FlavorDB / FooDB / USDA, scale up to thousands of
+ingredients, re-weight the two losses, and probably move to two layers of
+message passing so flavour and process can interact through nutrient (and
+vice versa) instead of only through ingredients.
 
 ## Layout
 
@@ -62,22 +106,13 @@ The demo graph is synthetic but plausible: 28 ingredients (3 held out), 20 flavo
 sustainable-protein-gnn/
 ├── README.md
 ├── requirements.txt
-├── .gitignore
 ├── LICENSE
-├── run_demo.py
+├── run_demo.py             # build graph, train, evaluate
 ├── data/build_demo_graph.py
-├── src/
-│   ├── model.py
-│   ├── train.py
-│   └── evaluate.py
-└── scripts/inspect_graph.py
+└── src/
+    ├── model.py            # HeteroAttentionNet + CuisineHead + InfoNCE
+    ├── train.py            # training loop
+    └── evaluate.py         # LOO recall + cold-start retrieval
 ```
-
-## References
-
-- Wang et al., Heterogeneous Graph Attention Network, WWW 2019
-- Dong et al., metapath2vec, KDD 2017
-- Hu et al., Heterogeneous Graph Transformer, WWW 2020
-- van den Oord et al., Representation Learning with Contrastive Predictive Coding, 2018
 
 MIT licensed.
